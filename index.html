@@ -1,0 +1,869 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Akylman Kombat</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  body {
+    background: #111;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    font-family: monospace;
+  }
+  #wrap {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+  }
+  canvas {
+    width: 100%;
+    height: 100%;
+    max-width: 177.78vh;
+    max-height: 56.25vw;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    background: #dcdcdc;
+    box-shadow: 0 0 25px rgba(0,0,0,0.8);
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="480" height="270"></canvas>
+</div>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+const W = 480, H = 270;
+const WORLD_W = 1100;
+const GROUND_Y = 212;
+
+let state = 'MENU'; // MENU, FIGHT, PAUSE
+let mode = 'PVP';   // TRAIN, PVP
+let p1Choice = 0;   // 0: Barchynbek, 1: Nurel
+let p2Choice = 1;
+let menuStep = 0;   // 0: mode, 1: p1, 2: p2
+
+const keys = {};
+window.addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code)) e.preventDefault();
+  handleMenuKey(e.code);
+});
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+canvas.addEventListener('click', e => {
+  window.focus();
+  const rect = canvas.getBoundingClientRect();
+  const clickX = ((e.clientX - rect.left) / rect.width) * W;
+  const clickY = ((e.clientY - rect.top) / rect.height) * H;
+
+  // Кнопка паузы в правом верхнем углу во время боя
+  if (state === 'FIGHT' || state === 'PAUSE') {
+    if (clickX >= W - 26 && clickX <= W - 6 && clickY >= 8 && clickY <= 26) {
+      state = state === 'FIGHT' ? 'PAUSE' : 'FIGHT';
+      return;
+    }
+    if (state === 'PAUSE') {
+      state = 'MENU';
+      menuStep = 0;
+      return;
+    }
+  }
+
+  if (state === 'MENU') {
+    if (clickY >= 105 && clickY <= 190) {
+      if (clickX >= 55 && clickX <= 230) {
+        if (menuStep === 0) mode = 'TRAIN';
+        else if (menuStep === 1) p1Choice = 0;
+        else if (menuStep === 2) p2Choice = 0;
+        advanceMenu();
+        return;
+      } else if (clickX >= 250 && clickX <= 425) {
+        if (menuStep === 0) mode = 'PVP';
+        else if (menuStep === 1) p1Choice = 1;
+        else if (menuStep === 2) p2Choice = 1;
+        advanceMenu();
+        return;
+      }
+    }
+    advanceMenu();
+  } else if (p1 && p2 && (p1.dead || p2.dead)) {
+    resetFight();
+  }
+});
+
+function handleMenuKey(code) {
+  if (state === 'FIGHT' || state === 'PAUSE') {
+    if (code === 'Escape') {
+      state = 'MENU';
+      menuStep = 0;
+    }
+    if (code === 'KeyP') {
+      state = state === 'FIGHT' ? 'PAUSE' : 'FIGHT';
+    }
+    if (p1 && p2 && (p1.dead || p2.dead) && (code === 'Enter' || code === 'Space')) resetFight();
+    return;
+  }
+  if (code === 'ArrowLeft' || code === 'KeyA' || code === 'ArrowRight' || code === 'KeyD') {
+    if (menuStep === 0) mode = mode === 'TRAIN' ? 'PVP' : 'TRAIN';
+    else if (menuStep === 1) p1Choice = p1Choice === 0 ? 1 : 0;
+    else if (menuStep === 2) p2Choice = p2Choice === 0 ? 1 : 0;
+  }
+  if (code === 'Enter' || code === 'Space') advanceMenu();
+}
+
+function advanceMenu() {
+  if (menuStep === 0) {
+    menuStep = 1;
+  } else if (menuStep === 1) {
+    if (mode === 'TRAIN') startFight();
+    else menuStep = 2;
+  } else {
+    startFight();
+  }
+}
+
+class Fighter {
+  constructor(type, x, facing, isDummy = false) {
+    this.type = type; // 'barchynbek', 'nurel', 'dummy'
+    this.x = x;
+    this.y = GROUND_Y;
+    this.vx = 0;
+    this.vy = 0;
+    this.facing = facing;
+    this.isDummy = isDummy;
+
+    // Увеличенный запас HP у обоих бойцов
+    this.maxHp = isDummy ? 1500 : (type === 'barchynbek' ? 450 : 340);
+    this.hp = this.maxHp;
+    this.superCharge = 0; // 0..100
+    this.cdNormal = 0;
+    this.cdSpecial = 0;
+
+    this.state = 'IDLE'; // IDLE, WALK, JUMP, ATK1, ATK2, SUPER, HURT, KO
+    this.stateTimer = 0;
+    this.animFrame = 0;
+    this.superFlightTimer = 0;
+    this.hitDone = false;
+    this.dead = false;
+  }
+
+  get grounded() { return this.y >= GROUND_Y && this.superFlightTimer <= 0; }
+
+  update(dt, target, controls) {
+    this.animFrame += dt * 60;
+    if (this.cdNormal > 0) this.cdNormal = Math.max(0, this.cdNormal - dt);
+    if (this.cdSpecial > 0) this.cdSpecial = Math.max(0, this.cdSpecial - dt);
+
+    if (this.hp <= 0 && !this.dead) {
+      this.dead = true;
+      this.state = 'KO';
+      this.stateTimer = 0;
+      this.superFlightTimer = 0;
+    }
+
+    if (this.dead) {
+      this.stateTimer += dt;
+      if (this.y < GROUND_Y) {
+        this.vy += 900 * dt;
+        this.y = Math.min(GROUND_Y, this.y + this.vy * dt);
+      }
+      return;
+    }
+
+    if (this.isDummy) {
+      if (this.stateTimer > 0) {
+        this.stateTimer -= dt;
+        if (this.stateTimer <= 0) this.state = 'IDLE';
+      }
+      if (this.hp < this.maxHp && this.state === 'IDLE') {
+        this.hp = Math.min(this.maxHp, this.hp + 35 * dt);
+      }
+      return;
+    }
+
+    // Режим полёта ульты Нурэла (10 сек)
+    if (this.superFlightTimer > 0) {
+      this.superFlightTimer -= dt;
+      let mx = 0, my = 0;
+      if (keys[controls.left]) { mx = -1; this.facing = -1; }
+      if (keys[controls.right]) { mx = 1; this.facing = 1; }
+      if (keys[controls.up]) my = -1;
+      if (keys[controls.down]) my = 1;
+      this.x += mx * 160 * dt;
+      this.y += my * 140 * dt;
+      this.x = Math.max(40, Math.min(WORLD_W - 40, this.x));
+      this.y = Math.max(55, Math.min(GROUND_Y - 12, this.y));
+
+      if (Math.abs(this.x - target.x) < 48 && Math.abs(this.y - target.y) < 54) {
+        if (Math.floor(this.animFrame) % 14 === 0) dealDamage(this, target, 9, 0);
+      }
+      if (this.superFlightTimer <= 0) this.state = 'JUMP';
+      return;
+    }
+
+    if (this.stateTimer > 0) {
+      this.stateTimer -= dt;
+      this.processAttack(target);
+      if (this.stateTimer <= 0) this.state = 'IDLE';
+    } else {
+      this.vx = 0;
+      const speed = this.type === 'nurel' ? 148 : 128;
+      if (keys[controls.left]) { this.vx = -speed; this.facing = -1; }
+      if (keys[controls.right]) { this.vx = speed; this.facing = 1; }
+      if (keys[controls.up] && this.grounded) { this.vy = -345; }
+
+      if (keys[controls.atk1] && this.cdNormal <= 0) {
+        this.state = 'ATK1';
+        this.stateTimer = 0.36;
+        this.cdNormal = 0.50;
+        this.hitDone = false;
+      } else if (keys[controls.atk2] && this.cdSpecial <= 0) {
+        this.state = 'ATK2';
+        this.stateTimer = 0.65;
+        this.cdSpecial = 2.2;
+        this.hitDone = false;
+      } else if (keys[controls.super] && this.superCharge >= 100) {
+        this.superCharge = 0;
+        this.hitDone = false;
+        if (this.type === 'nurel') {
+          this.state = 'SUPER';
+          this.superFlightTimer = 10.0;
+          this.y -= 25;
+        } else {
+          this.state = 'SUPER';
+          this.stateTimer = 1.1;
+        }
+      } else if (!this.grounded) {
+        this.state = 'JUMP';
+      } else if (this.vx !== 0) {
+        this.state = 'WALK';
+      } else {
+        this.state = 'IDLE';
+      }
+    }
+
+    this.x += this.vx * dt;
+    this.x = Math.max(35, Math.min(WORLD_W - 35, this.x));
+    if (!this.grounded) {
+      this.vy += 920 * dt;
+      this.y += this.vy * dt;
+      if (this.y >= GROUND_Y) { this.y = GROUND_Y; this.vy = 0; }
+    }
+  }
+
+  processAttack(target) {
+    const dist = (target.x - this.x) * this.facing;
+    const sameY = Math.abs(target.y - this.y) < 42;
+
+    if (this.type === 'barchynbek') {
+      if (this.state === 'ATK1' && this.stateTimer < 0.2 && !this.hitDone) {
+        if (dist > -10 && dist < 52 && sameY) {
+          dealDamage(this, target, 20, 18);
+          spawnParticles(this.x + this.facing * 26, GROUND_Y, '#d7ccc8', 10);
+          shake = 4;
+          this.hitDone = true;
+        }
+      }
+      if (this.state === 'ATK2' && !this.hitDone && this.stateTimer < 0.35) {
+        if (dist > -10 && dist < 64 && sameY) {
+          dealDamage(this, target, 34, 28);
+          spawnParticles(target.x, target.y - 25, '#ffffff', 12);
+          shake = 6;
+          this.hitDone = true;
+        }
+      }
+      if (this.state === 'SUPER' && this.stateTimer < 0.65 && !this.hitDone) {
+        if (dist > 0 && dist < 220 && sameY) {
+          dealDamage(this, target, 75, 0);
+          spawnParticles(target.x, target.y - 25, '#ffeb3b', 18);
+          shake = 9;
+          this.hitDone = true;
+        }
+      }
+    } else if (this.type === 'nurel') {
+      // Удлинённая обычная атака руками Нурэла
+      if (this.state === 'ATK1' && this.stateTimer < 0.24 && !this.hitDone) {
+        if (dist > -5 && dist < 68 && sameY) {
+          dealDamage(this, target, 19, 20);
+          spawnParticles(target.x, target.y - 28, '#90caf9', 10);
+          shake = 4;
+          this.hitDone = true;
+        }
+      }
+      // Удлинённая необычная атака (крик HELP ME!)
+      if (this.state === 'ATK2' && this.stateTimer < 0.48 && !this.hitDone) {
+        if (dist > 0 && dist < 185 && sameY) {
+          dealDamage(this, target, 32, 30);
+          projectiles.push({
+            x: this.x + this.facing * 18,
+            y: this.y - 36,
+            vx: this.facing * 270,
+            life: 0.55,
+            text: 'HELP ME!'
+          });
+          shake = 6;
+          this.hitDone = true;
+        }
+      }
+    }
+  }
+}
+
+let p1, p2, particles = [], floatingTexts = [], projectiles = [], shake = 0;
+let camX = 0, camZoom = 1;
+
+function startFight() {
+  state = 'FIGHT';
+  resetFight();
+}
+
+function resetFight() {
+  const c1 = p1Choice === 0 ? 'barchynbek' : 'nurel';
+Используйте код с осторожностью.
+const c2 = mode === 'TRAIN' ? 'dummy' : (p2Choice === 0 ? 'barchynbek' : 'nurel');
+p1 = new Fighter(c1, 200, 1, false);
+p2 = new Fighter(c2, 390, -1, mode === 'TRAIN');
+particles = [];
+floatingTexts = [];
+projectiles = [];
+}
+function dealDamage(attacker, target, dmg, chargeGain) {
+target.hp = Math.max(0, target.hp - dmg);
+if (!target.dead && target.state === 'IDLE') {
+target.state = 'HURT';
+target.stateTimer = 0.18;
+}
+if (chargeGain > 0) attacker.superCharge = Math.min(100, attacker.superCharge + chargeGain);
+floatingTexts.push({ x: target.x, y: target.y - 48, text: '-' + dmg, life: 0.75, color: '#ff5252' });
+}
+function spawnParticles(x, y, color, count) {
+for (let i = 0; i < count; i++) {
+particles.push({
+x, y,
+vx: (Math.random() - 0.5) * 140,
+vy: -Math.random() * 120 - 20,
+color,
+life: 0.35 + Math.random() * 0.25
+});
+}
+}
+function drawBackground() {
+ctx.fillStyle = '#eceff1';
+ctx.fillRect(0, 0, WORLD_W, 130);
+ctx.fillStyle = '#f5f0dc';
+ctx.fillRect(0, 130, WORLD_W, 45);
+ctx.fillStyle = '#b0bec5';
+ctx.fillRect(0, 173, WORLD_W, 3);
+ctx.fillStyle = '#d7a86e';
+ctx.fillRect(0, 176, WORLD_W, H - 176);
+ctx.fillStyle = '#b8864b';
+for (let y = 176; y < H; y += 12) {
+ctx.fillRect(0, y, WORLD_W, 1);
+for (let x = (y % 24 === 0 ? 0 : 20); x < WORLD_W; x += 40) {
+ctx.fillRect(x, y, 1, 12);
+}
+}
+// Белые шкафчики
+const lockerPositions =;
+for (let baseX of lockerPositions) {
+ctx.fillStyle = '#cfd8dc';
+ctx.fillRect(baseX, 58, 96, 115);
+ctx.strokeStyle = '#90a4ae';
+ctx.strokeRect(baseX + 0.5, 58.5, 95, 114);
+for (let r = 0; r < 4; r++) {
+for (let c = 0; c < 4; c++) {
+let lx = baseX + c * 24, ly = 58 + r * 28.5;
+ctx.strokeRect(lx + 0.5, ly + 0.5, 23, 28);
+ctx.fillStyle = '#aed581';
+ctx.fillRect(lx + 3, ly + 22, 5, 2);
+}
+}
+}
+// Швабра и ведро
+ctx.fillStyle = '#ffd54f';
+ctx.fillRect(128, 152, 22, 22);
+ctx.fillStyle = '#90a4ae';
+ctx.fillRect(130, 155, 18, 19);
+ctx.fillStyle = '#78909c';
+ctx.fillRect(123, 102, 2, 70);
+ctx.fillStyle = '#4fc3f7';
+ctx.fillRect(156, 155, 14, 19);
+// Тележка с ноутбуками
+ctx.fillStyle = '#d7ccc8';
+ctx.fillRect(265, 112, 42, 56);
+ctx.fillStyle = '#455a64';
+ctx.fillRect(269, 118, 22, 42);
+ctx.fillStyle = '#263238';
+ctx.fillRect(272, 168, 5, 6);
+ctx.fillRect(297, 168, 5, 6);
+// Провод в розетку
+ctx.strokeStyle = '#37474f';
+ctx.beginPath();
+ctx.moveTo(307, 152);
+ctx.quadraticCurveTo(335, 162, 360, 142);
+ctx.stroke();
+// Вывеска AKYLMAN KOMBAT
+ctx.fillStyle = '#ffffff';
+ctx.fillRect(225, 42, 200, 62);
+ctx.strokeStyle = '#42a5f5';
+ctx.lineWidth = 2;
+ctx.setLineDash([5, 3]);
+ctx.strokeRect(225, 42, 200, 62);
+ctx.setLineDash([]);
+ctx.lineWidth = 1;
+ctx.textAlign = 'center';
+ctx.font = 'bold 20px monospace';
+ctx.fillStyle = '#1a237e';
+ctx.fillText('AKYLMAN', 326, 68);
+ctx.fillText('KOMBAT', 326, 92);
+ctx.fillStyle = '#ffb300';
+ctx.fillText('AKYLMAN', 325, 67);
+ctx.fillText('KOMBAT', 325, 91);
+// Интерактивная доска
+ctx.fillStyle = '#263238';
+ctx.fillRect(455, 46, 165, 86);
+ctx.fillStyle = '#37474f';
+ctx.fillRect(461, 52, 153, 74);
+ctx.fillStyle = '#66bb6a';
+ctx.fillRect(463, 128, 3, 2);
+// Парты со стульями
+const deskPositions =;
+for (let dx of deskPositions) {
+ctx.fillStyle = '#90a4ae';
+ctx.fillRect(dx, 162, 56, 4);
+ctx.fillRect(dx + 6, 166, 3, 28);
+ctx.fillRect(dx + 47, 166, 3, 28);
+ctx.fillStyle = '#e53935';
+ctx.fillRect(dx + 12, 146, 26, 16);
+ctx.fillStyle = '#b0bec5';
+ctx.fillRect(dx + 15, 130, 2, 16);
+ctx.fillRect(dx + 33, 130, 2, 16);
+}
+}
+function drawFighter(f) {
+ctx.save();
+ctx.translate(Math.round(f.x), Math.round(f.y));
+if (f.dead) {
+ctx.rotate((Math.PI / 2) * -f.facing);
+ctx.translate(0, -10);
+} else {
+ctx.scale(f.facing, 1);
+}
+if (f.isDummy) {
+const wobble = f.state === 'HURT' ? Math.sin(f.animFrame * 1.5) * 3 : 0;
+ctx.translate(wobble, 0);
+ctx.fillStyle = '#263238';
+ctx.fillRect(-14, -4, 28, 4);
+ctx.fillStyle = '#37474f';
+ctx.fillRect(-11, -22, 22, 18);
+ctx.fillStyle = '#546e7a';
+ctx.fillRect(-8, -14, 16, 8);
+ctx.fillStyle = '#c62828';
+ctx.fillRect(-10, -40, 20, 18);
+ctx.fillStyle = '#ef5350';
+ctx.fillRect(-7, -33, 14, 9);
+ctx.fillStyle = '#1565c0';
+ctx.fillRect(-8, -54, 16, 14);
+ctx.fillStyle = '#ffb74d';
+ctx.fillRect(-4, -50, 2, 2);
+ctx.fillRect(2, -50, 2, 2);
+ctx.restore();
+return;
+}
+const walkCycle = f.state === 'WALK' ? Math.sin(f.animFrame * 0.35) : 0;
+if (f.type === 'barchynbek') {
+ctx.fillStyle = '#263238';
+ctx.fillRect(-6 + walkCycle * 4, -22, 5, 20);
+ctx.fillRect(1 - walkCycle * 4, -22, 5, 20);
+ctx.fillStyle = '#eceff1';
+ctx.fillRect(-6 + walkCycle * 4, -3, 7, 3);
+ctx.fillRect(1 - walkCycle * 4, -3, 7, 3);
+let lean = f.state === 'ATK1' ? 4 : (f.state === 'ATK2' ? 3 : 0);
+ctx.fillStyle = '#64b5f6';
+ctx.fillRect(-7 + lean, -42, 14, 20);
+ctx.fillStyle = '#1e88e5';
+ctx.fillRect(-7 + lean, -42, 14, 3);
+ctx.fillStyle = '#ffcc80';
+ctx.fillRect(-6 + lean, -56, 12, 14);
+ctx.fillRect(-4 + lean, -45, 10, 4);
+ctx.fillStyle = '#212121';
+ctx.fillRect(-7 + lean, -59, 14, 5);
+ctx.fillRect(-7 + lean, -56, 3, 7);
+ctx.fillStyle = '#ffffff';
+ctx.fillRect(1 + lean, -53, 4, 3);
+const eyeShift = f.state === 'SUPER' ? Math.round(Math.sin(f.animFrame * 1.8) * 1.5) : 1;
+ctx.fillStyle = '#000000';
+ctx.fillRect(2 + lean + eyeShift, -52, 2, 2);
+ctx.fillStyle = '#ffcc80';
+if (f.state === 'ATK1') {
+ctx.fillStyle = '#000';
+ctx.fillRect(2 + lean, -46, 4, 3);
+ctx.fillStyle = '#263238';
+ctx.fillRect(6, -16, 14, 6);
+} else if (f.state === 'ATK2') {
+const punch = Math.sin(f.animFrame * 1.4) * 8;
+ctx.fillRect(6, -38, 12 + punch, 4);
+ctx.fillRect(6, -33, 12 - punch, 4);
+} else if (f.state === 'SUPER') {
+ctx.fillRect(6, -38, 10, 4);
+ctx.fillStyle = 'rgba(255, 255, 255, 0.75)';
+ctx.beginPath();
+ctx.moveTo(6 + lean, -52);
+ctx.lineTo(205, -75);
+ctx.lineTo(205, -25);
+ctx.closePath();
+ctx.fill();
+} else {
+ctx.fillRect(2 + lean, -37, 8, 4);
+}
+} else {
+// НУРЭЛ: руки плотно прикреплены к плечам и запястьям, удлинённые удары
+const isMoving = f.state === 'WALK';
+const bodyLean = isMoving ? -5 : 0;
+if (f.superFlightTimer > 0) {
+const floatY = Math.sin(f.animFrame * 0.2) * 4;
+ctx.translate(0, floatY);
+ctx.fillStyle = '#263238';
+ctx.fillRect(-10, -16, 20, 6);
+ctx.fillStyle = '#283593';
+ctx.fillRect(-7, -36, 14, 20);
+ctx.fillStyle = '#f8bbd0';
+ctx.fillRect(-11, -58, 22, 16);
+ctx.fillStyle = '#ffcc80';
+ctx.fillRect(-7, -46, 14, 10);
+ctx.fillStyle = '#00e5ff';
+ctx.fillRect(-2, -52, 4, 4);
+ctx.fillStyle = '#00e676';
+ctx.font = 'bold 9px monospace';
+const syms = ['π', 'Σ', '√', '7', '+'];
+for (let i = 0; i < syms.length; i++) {
+const ang = f.animFrame * 0.08 + i * 1.25;
+ctx.fillText(syms[i], Math.cos(ang) * 28, -32 + Math.sin(ang) * 22);
+}
+ctx.restore();
+return;
+}
+// Ноги
+const legForward = isMoving ? 4 : 0;
+ctx.fillStyle = '#1c2331';
+ctx.fillRect(-4 + legForward + walkCycle * 5, -26, 4, 23);
+ctx.fillRect(1 + legForward - walkCycle * 5, -26, 4, 23);
+ctx.fillStyle = '#111111';
+ctx.fillRect(-4 + legForward + walkCycle * 5, -4, 8, 4);
+ctx.fillRect(1 + legForward - walkCycle * 5, -4, 8, 4);
+// Торс
+ctx.fillStyle = '#283593';
+ctx.fillRect(-6 + bodyLean, -48, 12, 23);
+ctx.fillStyle = '#cfd8dc';
+ctx.fillRect(-1 + bodyLean, -48, 2, 23);
+// Голова
+ctx.fillStyle = '#ffcc80';
+ctx.fillRect(-6 + bodyLean, -62, 12, 14);
+ctx.fillStyle = '#212121';
+ctx.fillRect(-6 + bodyLean, -64, 12, 3);
+ctx.fillStyle = '#ffffff';
+ctx.fillRect(0 + bodyLean, -59, 5, 4);
+ctx.fillStyle = '#000000';
+ctx.fillRect(2 + bodyLean, -58, 2, 2);
+ctx.fillStyle = '#ffffff';
+ctx.fillRect(-1 + bodyLean, -52, 6, 2);
+// Руки — плотно от плеча до запястья с кистью
+const shoulderX = -2 + bodyLean;
+const shoulderY = -46;
+if (f.state === 'ATK1') {
+// Длинная волнообразная атака руками прямо от плеча вперёд
+const reach = 52;
+const segments = 6;
+for (let s = 0; s < segments; s++) {
+const segW = reach / segments;
+const sx = shoulderX + 4 + s * segW;
+const sy = shoulderY + Math.sin(f.animFrame * 0.9 + s * 0.9) * 3;
+ctx.fillStyle = '#90a4ae';
+ctx.fillRect(sx, sy, segW + 1, 4);
+if (s === segments - 1) {
+// Запястье и кулак на конце
+ctx.fillStyle = '#ffcc80';
+ctx.fillRect(sx + segW, sy, 5, 4);
+}
+}
+} else if (f.state === 'ATK2') {
+// Открытый рот при крике HELP ME! и поднятые от плеча руки
+ctx.fillStyle = '#000000';
+ctx.fillRect(0 + bodyLean, -53, 5, 4);
+ctx.fillStyle = '#90a4ae';
+ctx.fillRect(shoulderX + 2, shoulderY - 2, 12, 4);
+ctx.fillStyle = '#ffcc80';
+ctx.fillRect(shoulderX + 14, shoulderY - 2, 4, 4);
+} else if (isMoving) {
+// При беге руки тянутся назад прямо от плеча без разрывов, с запястьем и кистью на конце
+const sway = Math.round(Math.sin(f.animFrame * 0.4) * 2);
+ctx.fillStyle = '#90a4ae';
+ctx.fillRect(shoulderX - 10, shoulderY, 12, 4); // плечо -> локоть
+ctx.fillRect(shoulderX - 13 + sway, shoulderY + 3, 4, 12); // предплечье до запястья
+ctx.fillStyle = '#ffcc80';
+ctx.fillRect(shoulderX - 13 + sway, shoulderY + 15, 4, 4); // запястье и кисть
+} else {
+// В стойке рука висит ровно от плеча вдоль корпуса до запястья
+ctx.fillStyle = '#90a4ae';
+ctx.fillRect(shoulderX, shoulderY, 4, 17);
+ctx.fillStyle = '#ffcc80';
+ctx.fillRect(shoulderX, shoulderY + 17, 4, 4); // запястье и кисть
+}
+}
+ctx.restore();
+}
+function drawPortrait(x, y, type) {
+ctx.fillStyle = '#263238';
+ctx.fillRect(x, y, 24, 24);
+ctx.fillStyle = '#4fc3f7';
+ctx.fillRect(x + 2, y + 2, 20, 20);
+if (type === 'barchynbek') {
+ctx.fillStyle = '#64b5f6';
+ctx.fillRect(x + 4, y + 17, 16, 5);
+ctx.fillStyle = '#ffcc80';
+ctx.fillRect(x + 6, y + 6, 12, 12);
+ctx.fillStyle = '#212121';
+ctx.fillRect(x + 5, y + 4, 14, 4);
+ctx.fillStyle = '#000';
+ctx.fillRect(x + 8, y + 10, 2, 2);
+ctx.fillRect(x + 14, y + 10, 2, 2);
+} else if (type === 'nurel') {
+ctx.fillStyle = '#283593';
+ctx.fillRect(x + 4, y + 17, 16, 5);
+ctx.fillStyle = '#ffcc80';
+ctx.fillRect(x + 6, y + 6, 12, 12);
+ctx.fillStyle = '#212121';
+ctx.fillRect(x + 6, y + 4, 12, 3);
+ctx.fillStyle = '#fff';
+ctx.fillRect(x + 7, y + 9, 4, 3);
+ctx.fillRect(x + 13, y + 9, 4, 3);
+ctx.fillStyle = '#000';
+ctx.fillRect(x + 8, y + 10, 2, 2);
+ctx.fillRect(x + 14, y + 10, 2, 2);
+} else {
+ctx.fillStyle = '#c62828';
+ctx.fillRect(x + 6, y + 6, 12, 14);
+}
+}
+function drawHUD() {
+// Портреты как на твоём скриншоте
+drawPortrait(10, 8, p1.type);
+drawPortrait(W - 58, 8, p2.type);
+// Кнопка паузы справа вверху
+ctx.fillStyle = '#eceff1';
+ctx.fillRect(W - 26, 8, 18, 18);
+ctx.strokeStyle = '#90a4ae';
+ctx.strokeRect(W - 25.5, 8.5, 17, 17);
+ctx.fillStyle = '#37474f';
+ctx.fillRect(W - 20, 13, 2, 8);
+ctx.fillRect(W - 15, 13, 2, 8);
+// Полоски здоровья
+ctx.fillStyle = '#212121';
+ctx.fillRect(38, 12, 172, 14);
+ctx.fillRect(W - 234, 12, 172, 14);
+const p1Ratio = p1.hp / p1.maxHp;
+const p2Ratio = p2.hp / p2.maxHp;
+ctx.fillStyle = p1Ratio > 0.3 ? '#76ff03' : '#ff1744';
+ctx.fillRect(40, 14, Math.round(168 * p1Ratio), 10);
+ctx.fillStyle = p2Ratio > 0.3 ? '#76ff03' : '#ff1744';
+const w2 = Math.round(168 * p2Ratio);
+ctx.fillRect(W - 64 - w2, 14, w2, 10);
+ctx.fillStyle = '#ffffff';
+ctx.font = 'bold 9px monospace';
+ctx.textAlign = 'left';
+ctx.fillText(p1.type.toUpperCase(), 40, 10);
+ctx.fillStyle = '#00e5ff';
+ctx.textAlign = 'right';
+ctx.fillText('1P', 208, 10);
+ctx.fillStyle = '#ff4081';
+ctx.textAlign = 'left';
+ctx.fillText('2P', W - 232, 10);
+ctx.fillStyle = '#ffffff';
+ctx.textAlign = 'right';
+ctx.fillText(p2.isDummy ? 'МАНЕКЕН' : p2.type.toUpperCase(), W - 64, 10);
+// Шкала СУПЕР
+ctx.fillStyle = '#263238';
+ctx.fillRect(38, 28, 120, 5);
+ctx.fillStyle = p1.superCharge >= 100 ? '#ffea00' : '#00e5ff';
+ctx.fillRect(39, 29, Math.round(118 * (p1.superCharge / 100)), 3);
+ctx.fillStyle = '#ffffff';
+ctx.textAlign = 'center';
+ctx.fillText('СУПЕР ' + Math.round(p1.superCharge) + '%', 115, 42);
+if (!p2.isDummy) {
+ctx.fillStyle = '#263238';
+ctx.fillRect(W - 182, 28, 120, 5);
+ctx.fillStyle = p2.superCharge >= 100 ? '#ffea00' : '#00e5ff';
+ctx.fillRect(W - 181, 29, Math.round(118 * (p2.superCharge / 100)), 3);
+ctx.fillStyle = '#ffffff';
+ctx.fillText('СУПЕР ' + Math.round(p2.superCharge) + '%', W - 122, 42);
+}
+// Плашка управления сверху
+ctx.fillStyle = 'rgba(20, 25, 35, 0.85)';
+ctx.fillRect(66, 46, 348, 14);
+ctx.fillStyle = '#ffffff';
+ctx.textAlign = 'center';
+ctx.font = '8px monospace';
+if (mode === 'TRAIN') {
+ctx.fillText('ХОД/ПРЫЖОК [←↑→]   [Z] ОБЫЧН   [X] НЕОБЫЧН   [C] СУПЕР', W / 2, 55);
+} else {
+ctx.fillText('1P: WASD + F/G/H        2P: СТРЕЛКИ + K/L/M (NUM 1/2/3)', W / 2, 55);
+}
+if (state === 'PAUSE') {
+ctx.fillStyle = 'rgba(0,0,0,0.65)';
+ctx.fillRect(0, 95, W, 65);
+ctx.fillStyle = '#ffea00';
+ctx.font = 'bold 22px monospace';
+ctx.fillText('ПАУЗА', W / 2, 125);
+ctx.fillStyle = '#ffffff';
+ctx.font = '10px monospace';
+ctx.fillText('КЛИКНИ ПО ЭКРАНУ ДЛЯ ВЫХОДА В МЕНЮ ИЛИ НАЖМИ P', W / 2, 146);
+}
+if (p1.dead || p2.dead) {
+ctx.fillStyle = 'rgba(0,0,0,0.65)';
+ctx.fillRect(0, 95, W, 65);
+ctx.fillStyle = '#ffea00';
+ctx.font = 'bold 28px monospace';
+ctx.fillText('K.O.', W / 2, 128);
+ctx.fillStyle = '#ffffff';
+ctx.font = '10px monospace';
+ctx.fillText('НАЖМИ ENTER ИЛИ КЛИКНИ ДЛЯ РЕВАНША (ESC — МЕНЮ)', W / 2, 148);
+}
+}
+function drawMenu() {
+drawBackground();
+ctx.fillStyle = 'rgba(15, 20, 30, 0.82)';
+ctx.fillRect(0, 0, W, H);
+ctx.textAlign = 'center';
+ctx.font = 'bold 24px monospace';
+ctx.fillStyle = '#ffb300';
+ctx.fillText('AKYLMAN KOMBAT', W / 2, 48);
+ctx.font = '11px monospace';
+ctx.fillStyle = '#90caf9';
+const titles = [
+'ШАГ 1: ВЫБЕРИ РЕЖИМ ИГРЫ',
+'ШАГ 2: ВЫБЕРИ БОЙЦА (ИГРОК 1)',
+'ШАГ 3: ВЫБЕРИ БОЙЦА (ИГРОК 2)'
+];
+ctx.fillText(titles[menuStep], W / 2, 78);
+const opts = menuStep === 0
+? [
+{ title: 'ТРЕНИРОВКА', desc: 'Бой против манекена' },
+{ title: '1 НА 1', desc: 'Два игрока на клавиатуре' }
+]
+: [
+{ title: 'БАРЧЫНБЕК', desc: '450 HP • Удар / Серия / Луч' },
+{ title: 'НУРЭЛ', desc: '340 HP • Длинные руки / HELP ME / Полёт' }
+];
+const sel = menuStep === 0 ? (mode === 'TRAIN' ? 0 : 1) : (menuStep === 1 ? p1Choice : p2Choice);
+for (let i = 0; i < 2; i++) {
+const bx = 55 + i * 195, by = 105, bw = 175, bh = 85;
+ctx.fillStyle = sel === i ? '#1e88e5' : '#263238';
+ctx.fillRect(bx, by, bw, bh);
+ctx.strokeStyle = sel === i ? '#ffea00' : '#546e7a';
+ctx.lineWidth = 2;
+ctx.strokeRect(bx, by, bw, bh);
+ctx.fillStyle = '#ffffff';
+ctx.font = 'bold 13px monospace';
+ctx.fillText(opts[i].title, bx + bw / 2, by + 35);
+ctx.font = '8px monospace';
+ctx.fillStyle = '#cfd8dc';
+ctx.fillText(opts[i].desc, bx + bw / 2, by + 58);
+}
+ctx.fillStyle = '#ffd54f';
+ctx.font = '10px monospace';
+ctx.fillText('← / → ВЫБОР    •    ENTER / ПРОБЕЛ / КЛИК — ДАЛЕЕ', W / 2, 232);
+}
+let lastTime = performance.now();
+function loop(now) {
+const dt = Math.min(0.05, (now - lastTime) / 1000);
+lastTime = now;
+ctx.clearRect(0, 0, W, H);
+if (state === 'MENU') {
+drawMenu();
+} else {
+if (state === 'FIGHT') {
+const c1 = mode === 'TRAIN'
+? { left: 'ArrowLeft', right: 'ArrowRight', up: 'ArrowUp', down: 'ArrowDown', atk1: 'KeyZ', atk2: 'KeyX', super: 'KeyC' }
+: { left: 'KeyA', right: 'KeyD', up: 'KeyW', down: 'KeyS', atk1: 'KeyF', atk2: 'KeyG', super: 'KeyH' };
+const c2 = { left: 'ArrowLeft', right: 'ArrowRight', up: 'ArrowUp', down: 'ArrowDown', atk1: 'KeyK', atk2: 'KeyL', super: 'KeyM' };
+p1.update(dt, p2, c1);
+p2.update(dt, p1, c2);
+}
+const midX = (p1.x + p2.x) / 2;
+const dist = Math.abs(p1.x - p2.x);
+const targetZoom = Math.max(0.75, Math.min(1.0, 360 / (dist + 160)));
+camZoom += (targetZoom - camZoom) * 6 * dt;
+const viewW = W / camZoom;
+const targetCamX = Math.max(0, Math.min(WORLD_W - viewW, midX - viewW / 2));
+camX += (targetCamX - camX) * 8 * dt;
+ctx.save();
+if (shake > 0 && state === 'FIGHT') {
+ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+shake = Math.max(0, shake - 30 * dt);
+}
+ctx.scale(camZoom, camZoom);
+ctx.translate(-camX, 0);
+drawBackground();
+drawFighter(p2);
+drawFighter(p1);
+projectiles = projectiles.filter(pr => pr.life > 0);
+for (let pr of projectiles) {
+if (state === 'FIGHT') {
+pr.x += pr.vx * dt;
+pr.life -= dt;
+}
+ctx.fillStyle = rgba(33, 33, 33, ${Math.min(1, pr.life * 2)});
+ctx.font = 'bold 10px monospace';
+ctx.fillText(pr.text, pr.x, pr.y);
+}
+particles = particles.filter(pt => pt.life > 0);
+for (let pt of particles) {
+if (state === 'FIGHT') {
+pt.x += pt.vx * dt;
+pt.y += pt.vy * dt;
+pt.vy += 300 * dt;
+pt.life -= dt;
+}
+ctx.fillStyle = pt.color;
+ctx.fillRect(Math.round(pt.x), Math.round(pt.y), 3, 3);
+}
+floatingTexts = floatingTexts.filter(ft => ft.life > 0);
+for (let ft of floatingTexts) {
+if (state === 'FIGHT') {
+ft.y -= 28 * dt;
+ft.life -= dt;
+}
+ctx.fillStyle = ft.color;
+ctx.font = 'bold 11px monospace';
+ctx.fillText(ft.text, ft.x, ft.y);
+}
+ctx.restore();
+drawHUD();
+}
+requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+
+
+<FollowUp>
+Теперь можно двигаться дальше по **Akylman Kombat**:
+* Добавить **третьего одноклассника** (которого мы рисовали в голубой рубашке и больших чёрных сапожках — напиши его имя и 3 атаки)
+* Встроить **бота (ИИ)** для одиночного боя в режиме **1 на 1**
+* Добавить **8-битные звуки** ударов и атак
+</FollowUp>
